@@ -509,7 +509,14 @@ public class SlintAndroidJavaHelper {
             @Override
             public void run() {
                 InputMethodManager imm = (InputMethodManager) mActivity.getSystemService(Context.INPUT_METHOD_SERVICE);
-                imm.hideSoftInputFromWindow(mInputView.getWindowToken(), 0);
+                View focusedView = mActivity.getCurrentFocus();
+                // The window token is shared with independently hosted native editors.
+                if (focusedView == null || focusedView == mInputView
+                        || !focusedView.onCheckIsTextEditor()) {
+                    imm.hideSoftInputFromWindow(mInputView.getWindowToken(), 0);
+                } else {
+                    android.util.Log.d("Slint", "Keyboard hide skipped: another native editor owns focus");
+                }
                 mInputView.clearFocus();
                 mInputView.setCursorPos(0, 0, 0, 0, 0, 0);
             }
