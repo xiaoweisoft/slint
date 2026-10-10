@@ -3,6 +3,7 @@
 
 use std::{cell::RefCell, num::NonZeroU32, rc::Rc};
 
+use glow::HasContext;
 use i_slint_core::api::PlatformError;
 
 use crate::{FemtoVGRenderer, GraphicsBackend, WindowSurface};
@@ -17,8 +18,23 @@ use crate::{FemtoVGRenderer, GraphicsBackend, WindowSurface};
 /// This trait is unsafe because an implementation of get_proc_address could return dangling
 /// pointers. In practice an implementation of this trait should just forward to the EGL/WGL/CGL
 /// C library that implements EGL/CGL/WGL.
+/// A framebuffer owned by the host, stable for the lifetime of its GL context.
+/// The host provides color and depth/stencil attachments and may rotate the
+/// color allocation between frames. Slint never deletes this framebuffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenGLRenderTarget {
+    pub framebuffer: NonZeroU32,
+    /// Native row zero is GL's bottom row, while toolkit coordinates are top-left.
+    pub top_left_storage: bool,
+}
+
 #[allow(unsafe_code)]
 pub unsafe trait OpenGLInterface {
+    /// None uses the ordinary default window framebuffer. A custom target must
+    /// remain valid until the context is retired and be current after swapping.
+    fn render_target(&self) -> Option<OpenGLRenderTarget> {
+        None
+    }
     /// Ensures that the OpenGL context is current when returning from this function.
     fn ensure_current(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
     /// This function is called by the renderers when all OpenGL commands have been issued and
@@ -104,12 +120,33 @@ impl OpenGLBackend {
         let opengl_context = WebGLNeedsNoCurrentContext {};
 
         let opengl_context = Box::new(opengl_context);
+        opengl_context.ensure_current()?;
         #[cfg(not(target_arch = "wasm32"))]
         let gl_renderer = unsafe {
-            femtovg::renderer::OpenGl::new_from_function_cstr(|name| {
+            let mut renderer = femtovg::renderer::OpenGl::new_from_function_cstr(|name| {
                 opengl_context.get_proc_address(name)
             })
-            .unwrap()
+            .map_err(|error| PlatformError::from(error.to_string()))?;
+            if let Some(target) = opengl_context.render_target() {
+                renderer.set_screen_target(Some(glow::NativeFramebuffer(target.framebuffer)));
+                if target.top_left_storage {
+                    let gl = glow::Context::from_loader_function_cstr(|name| {
+                        opengl_context.get_proc_address(name)
+                    });
+                    if !gl.supported_extensions().contains("GL_EXT_clip_control") {
+                        return Err("top-left OpenGL target requires GL_EXT_clip_control".into());
+                    }
+                    let function = opengl_context.get_proc_address(c"glClipControlEXT");
+                    if function.is_null() {
+                        return Err("glClipControlEXT is unavailable".into());
+                    }
+                    renderer.set_screen_clip_control(std::mem::transmute::<
+                        *const std::ffi::c_void,
+                        unsafe extern "system" fn(u32, u32),
+                    >(function));
+                }
+            }
+            renderer
         };
 
         #[cfg(target_arch = "wasm32")]
