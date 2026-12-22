@@ -168,6 +168,8 @@ struct SkiaSharedContextInner {
     metal_context: OnceCell<metal_surface::SharedMetalContext>,
     #[cfg(skia_backend_vulkan)]
     vulkan_context: OnceCell<vulkan_surface::SharedVulkanContext>,
+    #[cfg(all(not(target_os = "apple"), not(target_family = "windows"), skia_backend_opengl))]
+    opengl_context: RefCell<Option<Rc<opengl_surface::SharedOpenGLContext>>>,
 }
 
 /// This data structure contains data that's intended to be shared across several instances of SkiaRenderer.

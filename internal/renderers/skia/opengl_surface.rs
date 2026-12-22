@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
 
 use std::num::NonZeroU32;
-use std::{cell::RefCell, sync::Arc};
+use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 use glutin::{
     config::GetGlConfig,
@@ -20,14 +24,66 @@ use i_slint_core::platform::PlatformError;
 
 use crate::SkiaSharedContext;
 
+pub(crate) struct SharedOpenGLContext {
+    #[allow(dead_code)]
+    raw_display: raw_window_handle::RawDisplayHandle,
+    // Drop Skia's DirectContext before the EGLContext and EGLConfig.
+    gr_context: RefCell<skia_safe::gpu::DirectContext>,
+    glutin_context: glutin::context::PossiblyCurrentContext,
+    #[allow(dead_code)]
+    config: glutin::config::Config,
+    fb_info: skia_safe::gpu::gl::FramebufferInfo,
+    current_surface_id: Cell<u64>,
+    next_surface_id: Cell<u64>,
+    projective_transform_cost: ProjectiveTransformCost,
+}
+
+impl SharedOpenGLContext {
+    fn alloc_surface_id(&self) -> u64 {
+        let id = self.next_surface_id.get().wrapping_add(1).max(1);
+        self.next_surface_id.set(id);
+        id
+    }
+
+    fn make_current(
+        &self,
+        surface_id: u64,
+        glutin_surface: &glutin::surface::Surface<glutin::surface::WindowSurface>,
+    ) -> Result<(), PlatformError> {
+        let was_current_surface = self.current_surface_id.get();
+        if !self.glutin_context.is_current() || was_current_surface != surface_id {
+            self.glutin_context.make_current(glutin_surface).map_err(
+                |glutin_error| -> PlatformError {
+                    format!("Skia Renderer: Error making context current: {glutin_error}").into()
+                },
+            )?;
+            self.current_surface_id.set(surface_id);
+            if was_current_surface != surface_id {
+                // Re-sync Skia's cached GL state for the newly bound default
+                // framebuffer while retaining all compiled GLSL shaders and
+                // uploaded glyph/image atlases.
+                self.gr_context.borrow_mut().reset(None);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SharedOpenGLContext {
+    fn drop(&mut self) {
+        if !self.glutin_context.is_current() {
+            self.gr_context.borrow_mut().abandon();
+        }
+    }
+}
+
 /// This surface type renders into the given window with OpenGL, using glutin and glow libraries.
 pub struct OpenGLSurface {
     fb_info: skia_safe::gpu::gl::FramebufferInfo,
-    surface: RefCell<skia_safe::Surface>,
-    gr_context: RefCell<skia_safe::gpu::DirectContext>,
-    glutin_context: glutin::context::PossiblyCurrentContext,
+    surface: RefCell<Option<skia_safe::Surface>>,
+    shared: Rc<SharedOpenGLContext>,
+    surface_id: u64,
     glutin_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
-    projective_transform_cost: ProjectiveTransformCost,
 }
 
 fn projective_transform_cost_for_gpu(
@@ -44,12 +100,24 @@ fn projective_transform_cost_for_gpu(
 
 impl super::Surface for OpenGLSurface {
     fn new(
-        _shared_context: &SkiaSharedContext,
+        shared_context: &SkiaSharedContext,
         window_handle: Arc<dyn raw_window_handle::HasWindowHandle + Send + Sync>,
         display_handle: Arc<dyn raw_window_handle::HasDisplayHandle + Send + Sync>,
         size: PhysicalWindowSize,
         requested_graphics_api: Option<RequestedGraphicsAPI>,
     ) -> Result<Self, PlatformError> {
+        #[cfg(all(not(target_os = "apple"), not(target_family = "windows"), skia_backend_opengl))]
+        if requested_graphics_api.is_none() {
+            if let Ok(surface) = Self::new_shared(
+                shared_context,
+                window_handle.clone(),
+                display_handle.clone(),
+                size,
+            ) {
+                return Ok(surface);
+            }
+        }
+        let _ = shared_context;
         Self::new_with_config(
             window_handle,
             display_handle,
@@ -65,13 +133,13 @@ impl super::Surface for OpenGLSurface {
     }
 
     fn projective_transform_cost(&self) -> ProjectiveTransformCost {
-        self.projective_transform_cost
+        self.shared.projective_transform_cost
     }
 
     fn with_graphics_api(&self, callback: &mut dyn FnMut(GraphicsAPI<'_>)) {
         let api = GraphicsAPI::NativeOpenGL {
             get_proc_address: &|name| {
-                self.glutin_context.display().get_proc_address(name) as *const _
+                self.shared.glutin_context.display().get_proc_address(name) as *const _
             },
         };
         callback(api)
@@ -96,11 +164,14 @@ impl super::Surface for OpenGLSurface {
     ) -> Result<(), PlatformError> {
         self.ensure_context_current()?;
 
-        let current_context = &self.glutin_context;
+        let current_context = &self.shared.glutin_context;
 
-        let gr_context = &mut self.gr_context.borrow_mut();
+        let gr_context = &mut self.shared.gr_context.borrow_mut();
 
-        let mut surface = self.surface.borrow_mut();
+        let mut surface_slot = self.surface.borrow_mut();
+        let surface = surface_slot.as_mut().ok_or_else(|| {
+            PlatformError::Other("Skia OpenGL Renderer: surface already released".into())
+        })?;
 
         let width = size.width.try_into().ok();
         let height = size.height.try_into().ok();
@@ -140,14 +211,14 @@ impl super::Surface for OpenGLSurface {
         self.ensure_context_current()?;
 
         if let Some((width, height)) = size.width.try_into().ok().zip(size.height.try_into().ok()) {
-            self.glutin_surface.resize(&self.glutin_context, width, height);
+            self.glutin_surface.resize(&self.shared.glutin_context, width, height);
         }
 
         Ok(())
     }
 
     fn bits_per_pixel(&self) -> Result<u8, PlatformError> {
-        let config = self.glutin_context.config();
+        let config = self.shared.glutin_context.config();
         let rgb_bits = match config.color_buffer_type() {
             Some(glutin::config::ColorBufferType::Rgb { r_size, g_size, b_size }) => {
                 r_size + g_size + b_size
@@ -202,6 +273,98 @@ impl super::Surface for OpenGLSurface {
 }
 
 impl OpenGLSurface {
+    #[cfg(all(not(target_os = "apple"), not(target_family = "windows"), skia_backend_opengl))]
+    fn new_shared(
+        shared_context: &SkiaSharedContext,
+        window_handle: Arc<dyn raw_window_handle::HasWindowHandle>,
+        display_handle: Arc<dyn raw_window_handle::HasDisplayHandle>,
+        size: PhysicalWindowSize,
+    ) -> Result<Self, PlatformError> {
+        let raw_display = display_handle
+            .display_handle()
+            .map_err(|e| format!("error obtaining display handle for skia opengl renderer: {e}"))?
+            .as_raw();
+
+        if let Some(shared) = shared_context.0.opengl_context.borrow().clone() {
+            if shared.raw_display == raw_display {
+                let width_nz: NonZeroU32 = size.width.try_into().map_err(|_| {
+                    format!(
+                        "Attempting to create window surface with an invalid width: {}",
+                        size.width
+                    )
+                })?;
+                let height_nz: NonZeroU32 = size.height.try_into().map_err(|_| {
+                    format!(
+                        "Attempting to create window surface with an invalid height: {}",
+                        size.height
+                    )
+                })?;
+                let window_raw = window_handle
+                    .window_handle()
+                    .map_err(|e| {
+                        format!("error obtaining window handle for skia opengl renderer: {e}")
+                    })?
+                    .as_raw();
+                let attrs = SurfaceAttributesBuilder::<WindowSurface>::new()
+                    .build(window_raw, width_nz, height_nz);
+                let glutin_surface = unsafe {
+                    shared
+                        .config
+                        .display()
+                        .create_window_surface(&shared.config, &attrs)
+                        .map_err(|e| format!("Error creating shared OpenGL window surface: {e}"))?
+                };
+                let surface_id = shared.alloc_surface_id();
+                shared.make_current(surface_id, &glutin_surface)?;
+                glutin_surface.resize(&shared.glutin_context, width_nz, height_nz);
+                glutin_surface
+                    .set_swap_interval(
+                        &shared.glutin_context,
+                        glutin::surface::SwapInterval::Wait(NonZeroU32::new(1).unwrap()),
+                    )
+                    .ok();
+
+                let width_i32: i32 = size.width.try_into().map_err(|e| {
+                    format!("Attempting to create window surface with invalid width: {e}")
+                })?;
+                let height_i32: i32 = size.height.try_into().map_err(|e| {
+                    format!("Attempting to create window surface with invalid height: {e}")
+                })?;
+                let skia_surface = {
+                    let mut gr_context = shared.gr_context.borrow_mut();
+                    Self::create_internal_surface(
+                        shared.fb_info,
+                        &shared.glutin_context,
+                        &mut gr_context,
+                        width_i32,
+                        height_i32,
+                    )?
+                };
+                return Ok(Self {
+                    fb_info: shared.fb_info,
+                    surface: RefCell::new(Some(skia_surface)),
+                    shared,
+                    surface_id,
+                    glutin_surface,
+                });
+            }
+        }
+
+        let created = Self::new_with_config(
+            window_handle,
+            display_handle,
+            size,
+            None,
+            glutin::config::ConfigTemplateBuilder::new(),
+            None,
+        )?;
+        let mut slot = shared_context.0.opengl_context.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(created.shared.clone());
+        }
+        Ok(created)
+    }
+
     pub fn new_with_config(
         window_handle: Arc<dyn raw_window_handle::HasWindowHandle>,
         display_handle: Arc<dyn raw_window_handle::HasDisplayHandle>,
@@ -223,6 +386,7 @@ impl OpenGLSurface {
         let display_handle = display_handle
             .display_handle()
             .map_err(|e| format!("error obtaining display handle for skia opengl renderer: {e}"))?;
+        let raw_display = display_handle.as_raw();
 
         let (current_glutin_context, glutin_surface) = Self::init_glutin(
             window_handle,
@@ -290,16 +454,26 @@ impl OpenGLSurface {
             &mut gr_context,
             width,
             height,
-        )?
-        .into();
+        )?;
+        let config = current_glutin_context.config();
+        let surface_id = 1;
+        let shared = Rc::new(SharedOpenGLContext {
+            raw_display,
+            gr_context: RefCell::new(gr_context),
+            glutin_context: current_glutin_context,
+            config,
+            fb_info,
+            current_surface_id: Cell::new(surface_id),
+            next_surface_id: Cell::new(surface_id),
+            projective_transform_cost,
+        });
 
         Ok(Self {
             fb_info,
-            surface,
-            gr_context: RefCell::new(gr_context),
-            glutin_context: current_glutin_context,
+            surface: RefCell::new(Some(surface)),
+            shared,
+            surface_id,
             glutin_surface,
-            projective_transform_cost,
         })
     }
 
@@ -362,14 +536,21 @@ impl OpenGLSurface {
                 .map_err(|e| format!("Could not find valid OpenGL display configurations: {e}"))?
                 .filter(|config| config_filter.as_ref().map_or(true, |filter_fn| filter_fn(config)))
                 .reduce(|accum, config| {
-                    let transparency_check = config.supports_transparency().unwrap_or(false)
-                        & !accum.supports_transparency().unwrap_or(false);
+                    // Prefer transparent configs, then lowest MSAA sample count,
+                    // then smallest depth buffer (Skia 2D does not need depth
+                    // and avoiding accidental MSAA/depth saves Mali GPU RAM).
+                    let accum_key = (
+                        !accum.supports_transparency().unwrap_or(false),
+                        accum.num_samples(),
+                        accum.depth_size(),
+                    );
+                    let config_key = (
+                        !config.supports_transparency().unwrap_or(false),
+                        config.num_samples(),
+                        config.depth_size(),
+                    );
 
-                    if transparency_check || config.num_samples() < accum.num_samples() {
-                        config
-                    } else {
-                        accum
-                    }
+                    if config_key < accum_key { config } else { accum }
                 })
                 .ok_or("Unable to find suitable GL config")?
         };
@@ -499,27 +680,41 @@ impl OpenGLSurface {
     }
 
     fn ensure_context_current(&self) -> Result<(), PlatformError> {
-        if !self.glutin_context.is_current() {
-            self.glutin_context.make_current(&self.glutin_surface).map_err(
-                |glutin_error| -> PlatformError {
-                    format!("Skia Renderer: Error making context current: {glutin_error}").into()
-                },
-            )?;
-        }
-        Ok(())
+        self.shared.make_current(self.surface_id, &self.glutin_surface)
     }
 }
 
 impl Drop for OpenGLSurface {
     fn drop(&mut self) {
-        // Make sure that the context is current before Skia calls glDelete***
-        // In the event that this fails for some reason (lost GL context), convey that to Skia so that it doesn't try to call
-        // glDelete***
-        if self.ensure_context_current().is_err() {
-            i_slint_core::debug_log!(
-                "Skia OpenGL Renderer warning: Failed to make context current for destruction - considering context abandoned."
-            );
-            self.gr_context.borrow_mut().abandon();
+        // Make sure this surface is current before flushing pending Skia work
+        // and releasing the backend render-target wrapper, then detach the
+        // shared EGLContext so destroying this WindowSurface never tears down
+        // the shared DirectContext or an actively bound EGLSurface.
+        if self.ensure_context_current().is_ok() {
+            {
+                let mut gr_context = self.shared.gr_context.borrow_mut();
+                gr_context.flush_and_submit();
+                self.surface.borrow_mut().take();
+                // Reclaim unlocked GPU textures/FBOs left by the closed window
+                // (keeping Mali GPU RAM bounded) while preserving the shared
+                // EGLContext and Skia's compiled GLSL ProgramCache.
+                gr_context
+                    .purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
+            }
+            if self.shared.current_surface_id.get() == self.surface_id {
+                let _ = self.shared.glutin_context.make_not_current_in_place();
+                self.shared.current_surface_id.set(0);
+            }
+        } else {
+            self.surface.borrow_mut().take();
+            if Rc::strong_count(&self.shared) == 1 {
+                i_slint_core::debug_log!(
+                    "Skia OpenGL Renderer warning: Failed to make context current for destruction - considering context abandoned."
+                );
+                self.shared.gr_context.borrow_mut().abandon();
+            } else if self.shared.current_surface_id.get() == self.surface_id {
+                self.shared.current_surface_id.set(0);
+            }
         }
     }
 }
