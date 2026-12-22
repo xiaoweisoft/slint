@@ -83,7 +83,88 @@ pub struct OpenGLSurface {
     surface: RefCell<Option<skia_safe::Surface>>,
     shared: Rc<SharedOpenGLContext>,
     surface_id: u64,
+    #[cfg(all(target_os = "linux", feature = "wayland-opengl"))]
+    wayland_handles: Option<(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
     glutin_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland-opengl"))]
+fn wayland_handles_from_raw(
+    raw_display: raw_window_handle::RawDisplayHandle,
+    raw_window: raw_window_handle::RawWindowHandle,
+) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void)> {
+    match (raw_display, raw_window) {
+        (
+            raw_window_handle::RawDisplayHandle::Wayland(display),
+            raw_window_handle::RawWindowHandle::Wayland(window),
+        ) => Some((display.display.as_ptr(), window.surface.as_ptr())),
+        _ => None,
+    }
+}
+
+/// Detach any committed buffer from a Wayland surface (`wl_surface.attach(NULL)`
+/// + `wl_surface.commit()` + `wl_display_flush()`) before `eglDestroySurface`.
+///
+/// On Mali Wayland WSI, `eglDestroySurface` blocks in `ppoll(wl_fd, 1s)` per
+/// unreleased `wl_buffer` waiting for `wl_buffer.release`. Because Slint
+/// destroys the renderer surface before `winit` drops the `wl_surface`, a
+/// compositor (such as wlroots `wlr_scene_surface`) still holds the last
+/// committed `wl_buffer` locked until the surface is detached or destroyed,
+/// causing 1-2 s UI freezes on window hide/close.
+#[cfg(all(target_os = "linux", feature = "wayland-opengl"))]
+unsafe fn detach_wayland_surface_before_egl_destroy(
+    wl_display: *mut std::ffi::c_void,
+    wl_surface: *mut std::ffi::c_void,
+) {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    union WlArgument {
+        i: i32,
+        o: *mut c_void,
+    }
+
+    #[derive(Clone, Copy)]
+    struct WaylandDetachFns {
+        marshal_array: unsafe extern "C" fn(*mut c_void, u32, *mut WlArgument),
+        display_flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    }
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_LAZY: c_int = 0x0001;
+    const RTLD_NOLOAD: c_int = 0x0004;
+    const WL_SURFACE_ATTACH: u32 = 1;
+    const WL_SURFACE_COMMIT: u32 = 6;
+
+    static WAYLAND_FNS: OnceLock<Option<WaylandDetachFns>> = OnceLock::new();
+    let Some(fns) = WAYLAND_FNS.get_or_init(|| {
+        // wayland-sys / libloading opens libwayland-client.so.0 with RTLD_LOCAL,
+        // so dlsym(RTLD_DEFAULT, ...) returns NULL unless we fetch the already-
+        // loaded library handle with RTLD_NOLOAD first.
+        let handle = dlopen(c"libwayland-client.so.0".as_ptr(), RTLD_LAZY | RTLD_NOLOAD);
+        let marshal_sym = dlsym(handle, c"wl_proxy_marshal_array".as_ptr());
+        let flush_sym = dlsym(handle, c"wl_display_flush".as_ptr());
+        if marshal_sym.is_null() || flush_sym.is_null() {
+            return None;
+        }
+        Some(WaylandDetachFns {
+            marshal_array: std::mem::transmute(marshal_sym),
+            display_flush: std::mem::transmute(flush_sym),
+        })
+    }) else {
+        return;
+    };
+
+    let mut attach_args =
+        [WlArgument { o: std::ptr::null_mut() }, WlArgument { i: 0 }, WlArgument { i: 0 }];
+    (fns.marshal_array)(wl_surface, WL_SURFACE_ATTACH, attach_args.as_mut_ptr());
+    (fns.marshal_array)(wl_surface, WL_SURFACE_COMMIT, std::ptr::null_mut());
+    let _ = (fns.display_flush)(wl_display);
 }
 
 fn projective_transform_cost_for_gpu(
@@ -345,6 +426,8 @@ impl OpenGLSurface {
                     surface: RefCell::new(Some(skia_surface)),
                     shared,
                     surface_id,
+                    #[cfg(all(target_os = "linux", feature = "wayland-opengl"))]
+                    wayland_handles: wayland_handles_from_raw(raw_display, window_raw),
                     glutin_surface,
                 });
             }
@@ -473,6 +556,8 @@ impl OpenGLSurface {
             surface: RefCell::new(Some(surface)),
             shared,
             surface_id,
+            #[cfg(all(target_os = "linux", feature = "wayland-opengl"))]
+            wayland_handles: wayland_handles_from_raw(raw_display, window_handle.as_raw()),
             glutin_surface,
         })
     }
@@ -714,6 +799,12 @@ impl Drop for OpenGLSurface {
                 self.shared.gr_context.borrow_mut().abandon();
             } else if self.shared.current_surface_id.get() == self.surface_id {
                 self.shared.current_surface_id.set(0);
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "wayland-opengl"))]
+        if let Some((wl_display, wl_surface)) = self.wayland_handles {
+            unsafe {
+                detach_wayland_surface_before_egl_destroy(wl_display, wl_surface);
             }
         }
     }
