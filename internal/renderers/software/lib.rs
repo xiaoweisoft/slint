@@ -3132,13 +3132,9 @@ impl<T: ProcessScene> sharedparley::GlyphRenderer for SceneBuilder<'_, T> {
         y_offset: sharedparley::PhysicalLength,
         glyphs_it: &mut dyn Iterator<Item = sharedparley::parley::layout::Glyph>,
     ) {
-        let fontdue_font = fonts::systemfonts::get_or_create_fontdue_font_from_blob_and_index(
-            &font.data, font.index,
-        );
         let font = fonts::vectorfont::VectorFont::new_from_blob_and_index(
             font.data.clone(),
             font.index,
-            fontdue_font,
             font_size.cast(),
         );
 
@@ -3158,16 +3154,14 @@ impl<T: ProcessScene> sharedparley::GlyphRenderer for SceneBuilder<'_, T> {
             )
             .cast();
 
+            let gl_x = PhysicalLength::new(glyph.x.truncate() as i16);
             let gl_y = PhysicalLength::new(glyph.y.truncate() as i16);
-            let target_rect: PhysicalRect = euclid::Rect::<f32, PhysicalPx>::new(
-                (PhysicalPoint::from_lengths(PhysicalLength::new(0), -gl_y - glyph.height)
+            let target_rect: PhysicalRect = PhysicalRect::new(
+                PhysicalPoint::from_lengths(gl_x, -gl_y - glyph.height)
                     + global_offset
-                    + glyph_offset)
-                    .cast()
-                    + euclid::vec2(glyph.bounds.xmin, 0.0),
-                glyph.size().cast(),
+                    + glyph_offset,
+                glyph.size(),
             )
-            .cast()
             .transformed(self.rotation);
 
             let data = {

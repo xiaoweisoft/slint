@@ -38,7 +38,7 @@ impl RenderableGlyph {
     }
 }
 
-// Subset of `RenderableGlyph`, specfically for VectorFonts.
+// Subset of `RenderableGlyph`, specifically for VectorFonts.
 #[cfg(feature = "systemfonts")]
 #[derive(Clone)]
 pub struct RenderableVectorGlyph {
@@ -48,7 +48,6 @@ pub struct RenderableVectorGlyph {
     pub height: PhysicalLength,
     pub alpha_map: Rc<[u8]>,
     pub pixel_stride: u16,
-    pub bounds: fontdue::OutlineBounds,
 }
 
 #[cfg(feature = "systemfonts")]
